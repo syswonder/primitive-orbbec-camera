@@ -30,6 +30,11 @@
 #   enable_depth         default true
 #   enable_point_cloud   default false
 #   enable_imu           default false                        — IMU published if supported
+#   disparity_range_mode    optional, default -1              — 64 / 128 / 256
+#   disparity_search_offset optional, default -1              — 0..127 (0 is valid)
+#     disparity_range_mode requires raw depth_profile 1280x800/1280x720/640x400/424x266.
+#     They are applied through the driver services after RGB+depth frames arrive;
+#     INIT fails unless the device readback confirms the requested value.
 #   device_preset        default ""                           — optional named string preset
 #   serial_number        default ""                           — optional device selector
 #   usb_port             default ""                           — optional sysfs port selector

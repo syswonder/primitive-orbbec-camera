@@ -50,6 +50,8 @@ orbbec_camera_rbnx/
   "enable_depth":         true,
   "enable_point_cloud":   false,
   "enable_imu":           false,
+  "disparity_range_mode": -1,
+  "disparity_search_offset": -1,
   "device_preset":        "",
   "serial_number":        "",
   "usb_port":             "",
@@ -64,6 +66,51 @@ On robots with more than one Orbbec camera, set either `serial_number` or
 `usb_port` so the driver cannot bind a different camera due to USB enumeration
 order. `usb_port` is the stable topology path reported by the Orbbec driver,
 for example `2-3`.
+
+### Gemini 330 disparity controls
+
+`disparity_range_mode` and `disparity_search_offset` are optional controls for
+Gemini 330-series cameras. Leave a key unset (or use `-1`) to keep the driver
+default. When set, both values must be integers (or decimal integer strings):
+
+- `disparity_range_mode`: `64`, `128`, or `256`.
+- `disparity_search_offset`: integer from `0` through `127` inclusive (`0` is
+  passed through, not treated as unset).
+
+Smaller disparity ranges increase the minimum working distance and reduce
+power; larger ranges reduce the minimum working distance at higher power. The
+driver's disparity range-mode service accepts only these raw depth
+resolutions: `1280x800`, `1280x720`, `640x400`, or `424x266`. When setting
+`disparity_range_mode`, choose `depth_profile` accordingly, for example:
+
+```json
+{
+  "depth_profile": "1280x720x15",
+  "disparity_range_mode": 64,
+  "disparity_search_offset": 45
+}
+```
+
+Other raw depth profiles are rejected by the driver's disparity range-mode
+service, even if color streaming works. Values outside the ranges above are
+rejected by the primitive during startup with a descriptive error.
+
+The validated values are passed to `gemini_330_series.launch.py`, and are also
+confirmed at runtime: after the first RGB and depth frames arrive, the
+primitive calls the driver's `set_disparity_range_mode` and
+`set_disparity_search_offset` services under `/<camera_name>/`. Initialization
+succeeds only when each configured control is acknowledged with the requested
+value read back from the device. A rejection or timeout stops the driver and
+fails initialization instead of silently keeping the default working range.
+The controls are reapplied after a watchdog restart.
+
+This runtime confirmation matters with `ros-humble-orbbec-camera` 2.10.7:
+launching with `disparity_range_mode:=64` or `256` still starts the Gemini
+336L at `128`, before the depth pipeline is ready. The runtime service then
+successfully switches the device between `64`, `128`, and `256` at
+`1280x720`. Note that `ros2 param get /<camera_name>/<camera_name>
+disparity_range_mode` reports the launch parameter, not this runtime change;
+the service response (device readback) is authoritative.
 
 Supported `camera_model` values (from `/opt/ros/humble/share/orbbec_camera/config/`):
 - `gemini330_series` — default, covers Gemini 335/336/330/335L/336L/330L/335Lg/335Le

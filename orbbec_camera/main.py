@@ -19,6 +19,8 @@ Lifecycle:
     on_init      — spawn orbbec_camera.launch.py with camera_name + profiles
                    → subscribe rgb+depth + intrinsics relay →
                    resolve extrinsics via tf2 → wait for first RGB frame →
+                   if disparity controls are configured, wait for RGB+depth
+                   frames and confirm them through the driver services →
                    declare rgb/depth/intrinsics/extrinsics topic_out
                    + snapshot + depth_snapshot.
     on_shutdown  — kill orbbec subprocess.
@@ -38,6 +40,12 @@ Config (from manifest):
     enable_depth         default true
     enable_point_cloud   default false
     enable_imu           default false
+    disparity_range_mode    optional (default -1): 64 / 128 / 256
+    disparity_search_offset optional (default -1): 0..127
+                         (disparity_range_mode requires a supported raw
+                          depth_profile: 1280x800/1280x720/640x400/424x266;
+                          controls are applied after frames arrive and
+                          confirmed by readback, or INIT fails)
     serial_number        default "" (optional device selector)
     usb_port             default "" (optional device selector)
     sentinel_timeout_s   default 30.0
@@ -62,7 +70,11 @@ from pathlib import Path
 import numpy as np
 
 from robonix_api import Primitive, Ok, Err
-from .launch_config import device_preset_args, device_selector_args
+from .launch_config import (
+    device_preset_args,
+    device_selector_args,
+    disparity_controls,
+)
 
 logging.basicConfig(
     level=os.environ.get("ORBBEC_LOG_LEVEL", "INFO"),
@@ -74,6 +86,108 @@ cap = Primitive(id="orbbec_camera", namespace="robonix/primitive/camera")
 
 _pkg_root: Path = Path(__file__).resolve().parent.parent
 _orbbec_proc: subprocess.Popen | None = None
+
+
+class _DisparityStatus:
+    """Result of applying one driver generation's disparity controls."""
+
+    def __init__(self, generation: int, deadline: float) -> None:
+        self.generation = generation
+        self.deadline = deadline
+        self.done = threading.Event()
+        self.error: str | None = None
+
+
+class _DisparitySuperseded(Exception):
+    """The driver generation that requested a setting is no longer current."""
+
+
+_disparity_lock = threading.Lock()
+_disparity_generation = 0
+_disparity_status: _DisparityStatus | None = None
+
+
+def _check_disparity_generation(proc: subprocess.Popen, generation: int) -> None:
+    if generation != _disparity_generation or proc is not _orbbec_proc:
+        raise _DisparitySuperseded()
+    returncode = proc.poll()
+    if returncode is not None:
+        raise RuntimeError(f"driver exited with code {returncode}")
+
+
+def _apply_disparity_controls(
+    proc: subprocess.Popen,
+    generation: int,
+    camera_name: str,
+    controls: dict[str, int],
+    status: _DisparityStatus,
+) -> None:
+    """Apply opt-in disparity controls after the driver's streams are active.
+
+    ros-humble-orbbec-camera 2.10.7 consumes the launch-file
+    ``disparity_range_mode`` in setupDevices() before the depth pipeline
+    starts.  On a Gemini 336L the property then still reads back 128 after a
+    launch request for 64 or 256.  The driver's own services run while the
+    stream is active and return the value read back from the device, so use
+    them here as the source of truth.  A rejected or inactive setting must
+    fail bring-up instead of silently running with the wrong working range.
+    """
+    try:
+        from robonix_api.ros import RosBackend  # type: ignore
+        from orbbec_camera_msgs.srv import SetInt32  # type: ignore
+
+        backend = RosBackend.get()
+        services = {
+            "disparity_range_mode": "set_disparity_range_mode",
+            "disparity_search_offset": "set_disparity_search_offset",
+        }
+        # The services can advertise themselves before the depth pipeline is
+        # ready.  At that point Gemini 336L answers a valid request with
+        # "Invalid disparity range mode. Allowed values:/128".  Wait until
+        # this wrapper has actually received RGB and depth frames from the
+        # current driver generation before touching either property.
+        while not (_rgb_received.is_set() and _depth_received.is_set()):
+            _check_disparity_generation(proc, generation)
+            if time.monotonic() >= status.deadline:
+                raise TimeoutError("no RGB/depth frames before applying disparity controls")
+            time.sleep(0.05)
+        for key, value in controls.items():
+            _check_disparity_generation(proc, generation)
+            client = backend.create_client(
+                SetInt32, f"/{camera_name}/{services[key]}",
+            )
+            while not client.service_is_ready():
+                _check_disparity_generation(proc, generation)
+                if time.monotonic() >= status.deadline:
+                    raise TimeoutError(f"service /{camera_name}/{services[key]} did not become ready")
+                time.sleep(0.1)
+
+            request = SetInt32.Request()
+            request.data = value
+            future = client.call_async(request)
+            while not future.done():
+                _check_disparity_generation(proc, generation)
+                if time.monotonic() >= status.deadline:
+                    raise TimeoutError(f"service /{camera_name}/{services[key]} did not respond")
+                time.sleep(0.05)
+            response = future.result()
+            expected = f"{key} updated to {value}"
+            if response is None:
+                raise RuntimeError(f"{key}={value}: driver returned no response")
+            if not response.success:
+                raise RuntimeError(f"{key}={value} rejected: {response.message}")
+            if expected not in response.message:
+                raise RuntimeError(f"{key}={value} was not applied: {response.message}")
+            log.info("%s; device readback confirmed", response.message)
+    except _DisparitySuperseded:
+        log.debug("disparity setup superseded by a newer driver generation")
+    except Exception as e:  # noqa: BLE001
+        log.error("failed to apply disparity controls: %s", e)
+        with _disparity_lock:
+            if status.generation == _disparity_generation:
+                status.error = str(e)
+    finally:
+        status.done.set()
 
 # ── driver supervision state (monotonic seconds) ─────────────────────────────
 _spawn_mono: float = 0.0
@@ -88,6 +202,7 @@ _latest_depth_jpeg: bytes | None = None
 _rgb_frame_id: str = "camera_color_optical_frame"
 _depth_frame_id: str = "camera_depth_optical_frame"
 _rgb_received = threading.Event()
+_depth_received = threading.Event()
 _extrinsics_pub = None  # rclpy publisher for the latched TF
 _intrinsics_pub = None  # rclpy publisher for the latched CameraInfo
 _intrinsics_published = False  # publish K once; intrinsics are static
@@ -138,6 +253,10 @@ def _spawn_orbbec(cfg: dict) -> None:
 
     selectors = device_selector_args(cfg)
     preset = device_preset_args(cfg)
+    controls = disparity_controls(cfg)
+    if controls and not enable_depth:
+        raise ValueError("disparity controls require enable_depth=true")
+    disparity = [f"{key}:={value}" for key, value in controls.items()]
     args = [
         "ros2", "launch", "orbbec_camera", launch_file,
         f"camera_name:={cam}",
@@ -153,6 +272,12 @@ def _spawn_orbbec(cfg: dict) -> None:
         f"depth_height:={depth_h}",
         f"depth_fps:={depth_fps}",
     ]
+    # Opt-in Gemini 330 disparity controls.  Leave both unset to preserve the
+    # upstream launch defaults (-1).  They are also applied through the
+    # driver's runtime services once streaming is active: the upstream
+    # launch-time range-mode write is not retained by the device before the
+    # depth pipeline starts (see _apply_disparity_controls).
+    args.extend(disparity)
     # Preserve the upstream string-typed Default preset unless the deployment
     # explicitly selects another named preset.
     args.extend(preset)
@@ -169,11 +294,33 @@ def _spawn_orbbec(cfg: dict) -> None:
     log.info("spawning orbbec camera (model=%s, cam=%s, device=%s) → %s",
              cam_model, cam, selector_text, log_path)
     log.debug("launch args: %s", " ".join(args))
+    # Re-arm the frame readiness gates for every (re)spawn so the disparity
+    # controls cannot run against the previous generation or a half-open
+    # pipeline.
+    _rgb_received.clear()
+    _depth_received.clear()
     _orbbec_proc = subprocess.Popen(
         args, stdout=log_fh, stderr=log_fh, start_new_session=True,
     )
     _spawn_mono = time.monotonic()
     _rgb_last_mono = 0.0  # a fresh driver has not delivered frames yet
+
+    global _disparity_generation, _disparity_status
+    timeout_s = max(1.0, float(cfg.get("sentinel_timeout_s", 30.0)))
+    with _disparity_lock:
+        _disparity_generation += 1
+        generation = _disparity_generation
+        status = _DisparityStatus(generation, _spawn_mono + timeout_s)
+        _disparity_status = status
+    if controls:
+        threading.Thread(
+            target=_apply_disparity_controls,
+            args=(_orbbec_proc, generation, cam, controls, status),
+            daemon=True,
+            name="orbbec-disparity-controls",
+        ).start()
+    else:
+        status.done.set()
 
 
 def _pgid_alive(pgid: int) -> bool:
@@ -327,6 +474,22 @@ def _watchdog_loop(cfg: dict) -> None:
             _spawn_orbbec(cfg)
         except Exception as e:  # noqa: BLE001
             log.warning("orbbec driver restart failed: %s", e)
+        else:
+            # A restarted driver must not silently return with default optics.
+            # Watchdog respawns use the same generation-tracked runtime
+            # service path as INIT; stop a generation whose requested controls
+            # were rejected or never confirmed so the next attempt can retry.
+            with _disparity_lock:
+                restart_status = _disparity_status
+            if restart_status is not None:
+                remaining = max(0.0, restart_status.deadline - time.monotonic())
+                if not restart_status.done.wait(timeout=remaining + 2.0):
+                    log.warning("disparity controls were not confirmed after restart — stopping driver")
+                    _kill_orbbec()
+                elif restart_status.error is not None:
+                    log.warning("disparity controls rejected after restart (%s) — stopping driver",
+                                restart_status.error)
+                    _kill_orbbec()
         _respawn_last_mono = time.monotonic()
 
 
@@ -419,6 +582,8 @@ def _on_rgb(msg) -> None:
 
 def _on_depth(msg) -> None:
     global _latest_depth_jpeg, _depth_frame_id
+    # Disparity controls are applied only after the depth stream is active.
+    _depth_received.set()
     try:
         jpg = _ros_image_to_jpeg(msg)
         with _state_lock:
@@ -604,6 +769,20 @@ def init(cfg: dict):
     if not _rgb_received.wait(timeout=sentinel_timeout):
         _kill_orbbec()
         return Err(f"no Image on {rgb_topic} within {sentinel_timeout:.1f}s")
+
+    # Opt-in disparity settings are confirmed by the driver's own device
+    # readback after streaming starts.  Do not declare a configured camera as
+    # ready if the requested working range could not be applied.
+    with _disparity_lock:
+        status = _disparity_status
+    if status is not None:
+        remaining = max(0.0, status.deadline - time.monotonic())
+        if not status.done.wait(timeout=remaining + 2.0):
+            _kill_orbbec()
+            return Err("disparity controls were not confirmed before timeout")
+        if status.error is not None:
+            _kill_orbbec()
+            return Err(f"disparity setup failed: {status.error}")
 
     cap.declare_ros2_topic(
         "robonix/primitive/camera/rgb",
