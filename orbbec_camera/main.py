@@ -88,6 +88,7 @@ _latest_depth_jpeg: bytes | None = None
 _rgb_frame_id: str = "camera_color_optical_frame"
 _depth_frame_id: str = "camera_depth_optical_frame"
 _rgb_received = threading.Event()
+_depth_received = threading.Event()
 _extrinsics_pub = None  # rclpy publisher for the latched TF
 _intrinsics_pub = None  # rclpy publisher for the latched CameraInfo
 _intrinsics_published = False  # publish K once; intrinsics are static
@@ -153,6 +154,9 @@ def _spawn_orbbec(cfg: dict) -> None:
         f"depth_height:={depth_h}",
         f"depth_fps:={depth_fps}",
     ]
+    disparity_range_mode = cfg.get("disparity_range_mode")
+    if disparity_range_mode is not None and str(disparity_range_mode).strip() != "":
+        args.append(f"disparity_range_mode:={int(disparity_range_mode)}")
     # Preserve the upstream string-typed Default preset unless the deployment
     # explicitly selects another named preset.
     args.extend(preset)
@@ -419,6 +423,7 @@ def _on_rgb(msg) -> None:
 
 def _on_depth(msg) -> None:
     global _latest_depth_jpeg, _depth_frame_id
+    _depth_received.set()
     try:
         jpg = _ros_image_to_jpeg(msg)
         with _state_lock:
@@ -427,6 +432,30 @@ def _on_depth(msg) -> None:
                 _depth_frame_id = msg.header.frame_id
     except Exception as e:  # noqa: BLE001
         log.warning("depth conversion error: %s", e)
+
+
+def _apply_disparity_range_mode(cam: str, cfg: dict) -> None:
+    """Apply disparity_range_mode after depth is live (driver rejects it before that)."""
+    value = cfg.get("disparity_range_mode")
+    if value is None or str(value).strip() == "":
+        return
+    mode = int(value)
+    service = f"/{cam}/set_disparity_range_mode"
+    request = f"{{data: {mode}}}"
+    try:
+        proc = subprocess.run(
+            ["ros2", "service", "call", service,
+             "orbbec_camera_msgs/srv/SetInt32", request],
+            capture_output=True, text=True, timeout=10.0, check=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("set disparity_range_mode=%s failed: %s", mode, exc)
+        return
+    if proc.returncode != 0 or "success=True" not in proc.stdout:
+        log.warning("set disparity_range_mode=%s failed: %s", mode,
+                    (proc.stdout or proc.stderr).strip())
+        return
+    log.info("disparity_range_mode=%s applied via %s", mode, service)
 
 
 # ── MCP snapshot tools (typed against codegen MCP dataclasses) ──────────────
@@ -506,6 +535,7 @@ def init(cfg: dict):
     depth_topic = cfg.get("depth_topic", f"/{cam}/depth/image_raw")
     sentinel_timeout = float(cfg.get("sentinel_timeout_s", 30.0))
     _rgb_received.clear()
+    _depth_received.clear()
 
     # ── extrinsics + intrinsics config ───────────────────────────────────
     camera_info_topic = cfg.get("camera_info_topic") or os.environ.get(
@@ -604,6 +634,10 @@ def init(cfg: dict):
     if not _rgb_received.wait(timeout=sentinel_timeout):
         _kill_orbbec()
         return Err(f"no Image on {rgb_topic} within {sentinel_timeout:.1f}s")
+    if _depth_received.wait(timeout=sentinel_timeout):
+        _apply_disparity_range_mode(cam, cfg)
+    else:
+        log.warning("no depth frame before setting disparity_range_mode")
 
     cap.declare_ros2_topic(
         "robonix/primitive/camera/rgb",
